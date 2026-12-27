@@ -179,7 +179,7 @@ PS5Dev/Byepervisor-Reborn            (upstream)
     `-- EchoStretch/Byepervisor-Reborn
             |-- multi firmware (12.x, 13.x)
             |-- HV / kernel dump
-            `-- byepervisor-1140-extended (this repo)
+            `-- byepervisor-reborn-extended-1140 (this repo)
                     |-- stripped to 11.40 only
                     `-- extended VMCB strike (TIER 1-3)
 ```
