@@ -1,16 +1,28 @@
 # Byepervisor Reborn Extended
 
-Fork of Byepervisor Reborn restricted to PlayStation 5 firmware 11.40,
+**PlayStation 5 firmware 11.40 only.** Fork of Byepervisor Reborn
 with a widely extended VMCB strike pass that removes almost every
 AMD-SVM intercept the Sony hypervisor normally keeps armed. After
 loading this payload the guest kernel runs with near-direct access to
 caches, control registers, model-specific registers and I/O ports.
 
+## Firmware support
+
+This build is **PlayStation 5 firmware 11.40 only**. The offset
+tables, symbol lookup, resume hook layout, VMCB scan window and
+TIER bitmasks were all derived from a single firmware. The loader
+explicitly refuses to start if `kernel_get_fw_version()` reports
+anything else, and prints a user visible notification before
+returning. Attempting to run it on a different firmware will not
+corrupt anything, it will simply abort at startup.
+
+Target hardware verified: regular and pro SoCs (SoC id 0x840fd0
+routes to the pro HV loader PA, everything else uses the regular PA).
+
 ## Status
 
-Production, PS5 firmware 11.40 only. Target hardware verified: regular
-and pro SoCs (SoC id 0x840fd0 routes to the pro HV loader PA, everything
-else uses the regular PA). Any other firmware is rejected at startup.
+Production. Empirically validated on PS5 FW 11.40 hardware: boot,
+rest mode cycle, strike apply, resume, verify all 16 of 16 VMCBs.
 
 ## What it does
 
@@ -179,7 +191,7 @@ PS5Dev/Byepervisor-Reborn            (upstream)
     `-- EchoStretch/Byepervisor-Reborn
             |-- multi firmware (12.x, 13.x)
             |-- HV / kernel dump
-            `-- byepervisor-reborn-extended-1140 (this repo)
+            `-- byepervisor-reborn-extended (this repo)
                     |-- stripped to 11.40 only
                     `-- extended VMCB strike (TIER 1-3)
 ```
