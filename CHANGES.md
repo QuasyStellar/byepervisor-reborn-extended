@@ -54,6 +54,20 @@ adds a tiered extension controlled by `BYPV_TIER`:
 * Intercept MSR_PROT (`VMCB_INTERCEPT_V3` bit 28) off.
 * `VMCB_IOPM_BASE_PA` bitmap zeroed (12 KiB).
 * `VMCB_MSRPM_BASE_PA` bitmap zeroed (8 KiB).
+* Exception intercepts cleared in `VMCB_INTERCEPT_EX` (0x08):
+  * `#DF` (bit 8)
+  * `#GP` (bit 13)
+  * `#PF` (bit 14)
+  * `#MC` (bit 18)
+  Removes the host-side vector for page faults, general-protection
+  faults, double faults and machine-check events taken during normal
+  kernel-side operation (for example `kernel_copyin` to a cross-process
+  DMAP alias).  With the baseline strike clearing `NESTED_CTRL.NP`,
+  the host `#PF` handler is in degraded state and tends to panic if a
+  guest fault is delivered to it; keeping these exceptions in the
+  guest IDT routes them to the standard FreeBSD `vm_fault` path
+  instead.  `#DB` (bit 1) is deliberately left set because the
+  isolated resume hook arms a debug-register trap in the guest IDT.
 
 ### Intentionally kept intact
 

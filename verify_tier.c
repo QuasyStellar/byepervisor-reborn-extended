@@ -19,8 +19,16 @@
 
 /* VMCB field offsets */
 #define VMCB_INTERCEPT_CR  0x00
+#define VMCB_INTERCEPT_EX  0x08
 #define VMCB_INTERCEPT_V3  0x0C
 #define VMCB_INTERCEPT_V4  0x10
+
+/* TIER 3+ expected clears in the EX intercept dword. */
+#if BYPV_TIER >= 3
+#  define EX_CLR ( (1u<<8) | (1u<<13) | (1u<<14) | (1u<<18) )
+#else
+#  define EX_CLR 0u
+#endif
 #define VMCB_IOPM_BASE_PA  0x40
 #define VMCB_MSRPM_BASE_PA 0x48
 #define VMCB_ASID          0x58
@@ -100,8 +108,8 @@ int verify_tier_state(void)
   uint32_t first_bad = 0;
 
   printf("\n=== VMCB verify (BYPV_TIER=%d) ===\n", BYPV_TIER);
-  printf("[v] expected: NESTED_CTRL=0x%lx VEC3_clr=0x%x VEC4_clr=0x%x CR_clr=0x%x\n",
-         (unsigned long)NCTL_TARGET, VEC3_CLR, VEC4_CLR, CR_CLR);
+  printf("[v] expected: NESTED_CTRL=0x%lx VEC3_clr=0x%x VEC4_clr=0x%x CR_clr=0x%x EX_clr=0x%x\n",
+         (unsigned long)NCTL_TARGET, VEC3_CLR, VEC4_CLR, CR_CLR, EX_CLR);
   printf("[v] scan PA 0x%lx..0x%lx via dmap 0x%lx\n",
          (unsigned long)SCAN_LO, (unsigned long)SCAN_HI,
          (unsigned long)dmap);
@@ -125,6 +133,7 @@ int verify_tier_state(void)
     uint32_t vec3 = kread32(p + VMCB_INTERCEPT_V3);
     uint32_t vec4 = kread32(p + VMCB_INTERCEPT_V4);
     uint32_t cr   = kread32(p + VMCB_INTERCEPT_CR);
+    uint32_t ex   = kread32(p + VMCB_INTERCEPT_EX);
     uint8_t  tlbc = (uint8_t)(kread32(p + VMCB_TLB_CONTROL) & 0xff);
     uint32_t clean = kread32(p + VMCB_CLEAN);
 
@@ -138,6 +147,7 @@ int verify_tier_state(void)
     if ((vec3 & VEC3_CLR) != 0) ok = 0;
     if ((vec4 & VEC4_CLR) != 0) ok = 0;
     if ((cr   & CR_CLR)   != 0) ok = 0;
+    if ((ex   & EX_CLR)   != 0) ok = 0;
 
 #if BYPV_TIER >= 3
     int iopm_zero  = bitmap_is_zero_sample(dmap + iopm, 0x3000);
@@ -150,8 +160,8 @@ int verify_tier_state(void)
       good_count++;
     } else if (first_bad == 0) {
       first_bad = (uint32_t)pa;
-      printf("[v] BAD @ pa=0x%08x asid=%u nctl=0x%lx vec3=0x%08x vec4=0x%08x cr=0x%08x (tlbc=0x%02x clean=0x%x - informational)\n",
-             (uint32_t)pa, asid, (unsigned long)nctl, vec3, vec4, cr, tlbc, clean);
+      printf("[v] BAD @ pa=0x%08x asid=%u nctl=0x%lx vec3=0x%08x vec4=0x%08x cr=0x%08x ex=0x%08x (tlbc=0x%02x clean=0x%x - informational)\n",
+             (uint32_t)pa, asid, (unsigned long)nctl, vec3, vec4, cr, ex, tlbc, clean);
 #if BYPV_TIER >= 3
       printf("[v]     iopm_zero_sample=%d msrpm_zero_sample=%d\n",
              iopm_zero, msrpm_zero);

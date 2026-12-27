@@ -247,6 +247,20 @@ static void vmcb_apply_extended(uint64_t p, uint64_t dmap)
    * GMET bit 3, or 8 to leave GMET alone so result matches legacy). */
   vmcb_write64(p + VMCB_NESTED_CTRL, NESTED_CTRL_TARGET);
 
+  /* TIER 3+: clear host-side kernel-fault exception intercepts so a
+   * #PF taken on a cross-process DMAP write (proc_phys_copyin against
+   * a live SceShellCore GOT page, etc.) stays in the guest IDT and
+   * is handled by the standard FreeBSD vm_fault path instead of
+   * being delivered as VMEXIT_EXCP_* to a Sony HV handler that was
+   * written for NP_ENABLE=1 - that handler dereferences stale state
+   * now that the baseline strike cleared NP and tends to panic.
+   * Cleared: #DF (8), #GP (13), #PF (14), #MC (18).  Deliberately
+   * NOT cleared: #DB (1), which khook uses in the guest IDT for the
+   * resume hook path. */
+  uint32_t ex = read32(p + VMCB_INTERCEPT_EX);
+  vmcb_write32(p + VMCB_INTERCEPT_EX,
+               ex & ~((1u<<8)|(1u<<13)|(1u<<14)|(1u<<18)));
+
   /* Force full VMCB reload on the next VMRUN so every change above
    * takes effect even if the clean bits would otherwise shortcut it. */
   vmcb_write32(p + VMCB_CLEAN, 0);
