@@ -6,6 +6,8 @@ cd "$(dirname "$0")"
 rm -f break_hv.o entry.o break_hv.elf break_hv.bin break_hv.h
 
 CC=${CC:-gcc}
+LD=${LD:-ld}
+OBJCOPY=${OBJCOPY:-objcopy}
 BYPV_TIER=${BYPV_TIER:-3}
 BYPV_KEEP_CR3W=${BYPV_KEEP_CR3W:-0}
 
@@ -22,7 +24,7 @@ echo "[break_hv] BYPV_TIER=$BYPV_TIER KEEP_CR3W=$BYPV_KEEP_CR3W"
 $CC $CFLAGS -c break_hv.c -o break_hv.o
 $CC -c entry.S -o entry.o
 
-ld -nostdlib -no-pie -T link.ld entry.o break_hv.o -o break_hv.elf
+$LD -nostdlib -no-pie -T link.ld entry.o break_hv.o -o break_hv.elf
 
-objcopy -O binary break_hv.elf break_hv.bin
+$OBJCOPY -O binary break_hv.elf break_hv.bin
 xxd -i -n break_hv break_hv.bin > break_hv.h

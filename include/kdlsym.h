@@ -57,5 +57,6 @@ uint64_t kdlsym(ksym_t sym);
 uint64_t rawoff(ksym_t sym);
 uint64_t kdldmap(uint64_t pa);
 uint64_t kdlpatch(kpatch_t patch);
+void kdset_dmap_1040(uint64_t dmap);
 
 #endif // KDLSYM_H

@@ -1,28 +1,54 @@
 # Byepervisor Reborn Extended
 
-**PlayStation 5 firmware 11.40 only.** Fork of Byepervisor Reborn
-with a widely extended VMCB strike pass that removes almost every
-AMD-SVM intercept the Sony hypervisor normally keeps armed. After
-loading this payload the guest kernel runs with near-direct access to
-caches, control registers, model-specific registers and I/O ports.
+**PlayStation 5 firmware 11.40 and 10.40 (regular retail).** Fork of
+Byepervisor Reborn with a widely extended VMCB strike pass that removes
+almost every AMD-SVM intercept the Sony hypervisor normally keeps armed
+on 11.40. On 10.40 the payload runs the proven loader's NP-only strike
+(GMET kept, no TIER intercept changes).
 
 ## Firmware support
 
-This build is **PlayStation 5 firmware 11.40 only**. The offset
-tables, symbol lookup, resume hook layout, VMCB scan window and
-TIER bitmasks were all derived from a single firmware. The loader
-explicitly refuses to start if `kernel_get_fw_version()` reports
-anything else, and prints a user visible notification before
-returning. Attempting to run it on a different firmware will not
-corrupt anything, it will simply abort at startup.
+The loader dispatches at runtime on `kernel_get_fw_version()`:
 
-Target hardware verified: regular and pro SoCs (SoC id 0x840fd0
-routes to the pro HV loader PA, everything else uses the regular PA).
+* **11.40 (`0x1140xxxx`)** — full tiered strike (TIER 1-3), unchanged.
+  Offset table/symbol lookup/resume hook/TIER bitmasks are 11.40-only.
+* **10.40 (`0x10400007` retail, regular SoC only)** — NP-only strike:
+  AP payload scans the VMCB window `0x62a00000..0x63800000`, requires
+  identity via guest CR3+RIP, exactly 16 VMCB candidates sharing ASID,
+  writes `NESTED_CTRL = nctl & ~1` (9 -> 8: NP cleared, GMET untouched)
+  and `CLEAN = 0`, then verifies 16/16 readback and the loader verifies
+  the live VMCBs again (`NESTED_CTRL == 8`).
+  TIER 1/2/3 intercept and IOPM/MSRPM changes are **not applied on
+  10.40**; `BYPV_TIER` is ignored for 10.40. 10.40 Pro is refused.
+  The 10.40 offset table lives in `include/offsets/10_40.h`; the 10.40
+  carrier is `resume_hook_1040.c` (derived from the 10.40 byepervisor
+  loader / 10.40 port offsets).
+  Local 10.40 VMCB dump (`dumps/hv/hv1040.bin`, `0x62a57000+i*0x2000`,
+  16/16): `CR=0x00100000` (WRITE_CR0 bit16 clear, WRITE_CR4 bit20 set),
+  `V3=0xdc480026` (INVD bit22/IOIO bit27/MSR bit28 set),
+  `V4=0x0000417f` (WBINVD bit9 **already clear**).  Thus no 10.40 tier
+  clear is needed for WBINVD/T7; the host `verify_1040_state` checks
+  `V4 & (1<<9) == 0` on all 16 VMCBs.  The 10.40 window also contains a
+  second 16-entry VMCB bank with a different ASID (live: ASID=2, nctl=9
+  at PA `0x62a2e000..`); host verify filters by the AP `asid_hint`, so
+  live verification reports 16/16 (not 16/32).
+
+Any other firmware aborts at startup with a notification.
+
+Target hardware verified on 11.40: regular and pro SoCs (SoC id
+0x840fd0 routes to the pro HV loader PA, everything else uses the
+regular PA). 10.40 regular retail has now been live-verified
+(2026-12-28): cold boot + rest/wake, 16/16 live VMCBs NP-only and
+`V4.WBINVD` bit9=0. 10.40 Pro is refused (untested).
 
 ## Status
 
-Production. Empirically validated on PS5 FW 11.40 hardware: boot,
-rest mode cycle, strike apply, resume, verify all 16 of 16 VMCBs.
+11.40: production. Empirically validated on PS5 FW 11.40 hardware:
+boot, rest mode cycle, strike apply, resume, verify all 16 of 16 VMCBs.
+
+10.40: NP-only support live-verified on 2026-12-28 regular retail
+(branch `1040-support`): rest/wake strike 16/16 (`NESTED_CTRL=8`,
+`V4 bit9=0`), host verify filtered by `asid_hint`. No TIER changes.
 
 ## What it does
 
@@ -91,10 +117,12 @@ before invoking `make`:
 make PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk
 ```
 
-The default build matches the production configuration:
-`BYPV_TIER=3`, `BYPV_KEEP_CR3W=0`. This is the configuration validated
-on hardware; change the tier or the keep flag only to bisect new
-behaviour.
+One ELF supports both firmwares (runtime dispatch). The default build
+matches the production 11.40 configuration: `BYPV_TIER=3`,
+`BYPV_KEEP_CR3W=0`. On 10.40 `BYPV_TIER` is not applied (NP-only path).
+The AP payload must fit the 0x800-byte staging slot (the loaders refuse
+a larger blob at arm time). Current build is 1980 bytes at TIER 3
+(`break_hv_len`).
 
 ### Build flags
 
@@ -157,19 +185,27 @@ hypervisor managed state and reset themselves after the first run.
 * The payload modifies hypervisor managed structures. If the console
   crashes during resume for any reason, a cold boot returns the
   console to a clean state and the payload can be reapplied.
+* 10.40: regular retail only (Pro refused), raw firmware `0x10400007`
+  only. The 10.40 carrier installs a temporary #DB/IST6 hook on
+  `HV_MP_STARTUP_CALL`, stages the AP payload in `DATA_CAVE`, enters
+  rest mode automatically and restores the gate/IST slots on completion
+  (or on rollback if `kh_install` fails). It verifies 16/16 VMCBs
+  independently from the host side after the AP reports `DONE-AP1`.
 
 ## Repository layout
 
 ```
 break_hv_payload/   AP side strike payload: entry.S + break_hv.c
-include/            headers plus the single remaining offset table
-kdlsym.c            11.40 only offset table lookup
-khook.c             IST6 gate hooking primitives
+include/            headers (offsets/11_40.h + offsets/10_40.h tables)
+kdlsym.c            firmware dispatch (11.40 / 10.40 offset tables)
+include/resume_hook_1040.h  10.40 carrier API
+khook.c             IST6 gate hooking primitives (10.40-compatible chain)
 main.c              loader: FW guard, cave install, resume hook, strike
 paging.c            guest page table walker
-resume_hook_1140.c  11.40 only isolated resume hook
+resume_hook_1140.c  11.40 isolated resume hook (TIER strike)
+resume_hook_1040.c  10.40 carrier (NP-only strike, 16/16 verify)
 util.c              kernel RW wrappers
-verify_tier.c       post strike per VMCB readback and verdict
+verify_tier.c       11.40 post strike per VMCB readback and verdict
 dump.c              optional HV / kernel text dump helpers
 ```
 
@@ -180,9 +216,9 @@ itself a fork of PS5Dev/Byepervisor-Reborn (originally authored by
 John Törnblom). The 11.40 offset table was contributed through
 tidewell/Byepervisor-Reborn (branch `fw-1140-support`) and later
 absorbed into the EchoStretch tree alongside the 12.x and 13.x
-offsets and the HV / kernel dump support. The fork here strips the
-tree back to 11.40 only and layers the tiered VMCB strike extension
-on top.
+offsets and the HV / kernel dump support. The fork here supports
+only 11.40 (tiered strike) and 10.40 (NP-only strike) and layers the
+extended VMCB strike work on top.
 
 ```
 PS5Dev/Byepervisor-Reborn            (upstream)
@@ -192,7 +228,7 @@ PS5Dev/Byepervisor-Reborn            (upstream)
             |-- multi firmware (12.x, 13.x)
             |-- HV / kernel dump
             `-- byepervisor-reborn-extended (this repo)
-                    |-- stripped to 11.40 only
+                    |-- 11.40 tiered + 10.40 NP-only
                     `-- extended VMCB strike (TIER 1-3)
 ```
 

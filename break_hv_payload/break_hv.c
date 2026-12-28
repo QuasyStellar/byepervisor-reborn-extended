@@ -16,6 +16,13 @@
  * Clearing GMET on 11.40 crashes the Sony resume path, so the bit is
  * never touched here regardless of tier.
  *
+ * 10.40 (AP_MODE_1040) uses the NP-only path proven by the 10.40
+ * byepervisor loader: same VMCB scan/identity/cardinality/readback,
+ * write NESTED_CTRL = nctl & ~1 (9 -> 8, GMET untouched), CLEAN = 0,
+ * and NO TIER 1/2/3 intercept or bitmap changes (those are 11.40-only
+ * until separately proven on 10.40).  This AP payload is shared by both
+ * firmwares; the loader passes the mode tag in param[7].
+ *
  * Production default: BYPV_TIER=3.
  *
  * Source: empirical research report byepervisor_full_options.md
@@ -74,8 +81,9 @@
 #define IOPM_SIZE   (12u * 1024u)
 #define MSRPM_SIZE  ( 8u * 1024u)
 
-/* AP payload mode tag and result markers (contract with resume_hook_1140.c). */
-#define AP_MODE_1160 0x313631312D504142ULL /* "BAP-1161" */
+/* AP payload mode tag and result markers (contract with resume hooks). */
+#define AP_MODE_1160 0x313631312D504142ULL /* "BAP-1161" (11.40 tiered) */
+#define AP_MODE_1040 0x313430312d504142ULL /* "BAP-1041" (10.40 NP-only) */
 #define MARK_ENTERED 0x454E544552454431ULL /* "ENTERED1" */
 #define MARK_DONE    0x444F4E452D415031ULL /* "DONE-AP1" */
 #define MODE_STRIKE  0x31454B4952545356ULL /* "VSTRIKE1" */
@@ -188,17 +196,22 @@ static __attribute__((noinline)) void zero_region(uint64_t start, uint32_t len)
  * unstruck value (9) or the fully-struck value (0) and defer the
  * strictness to the per-pass logic.
  */
-static int vmcb_profile_ok(uint64_t p, uint64_t asid)
+static int vmcb_profile_ok(uint64_t p, uint64_t asid, int np_only)
 {
   uint64_t nctl = read64(p + VMCB_NESTED_CTRL);
   uint64_t ncr3 = read64(p + VMCB_NESTED_CR3);
   uint64_t iopm = read64(p + VMCB_IOPM_BASE_PA);
 
-  /* Accept any of: original (9), legacy-struck (8), or extended-struck
-   * (0).  This keeps re-apply safe regardless of which TIER produced
-   * the previous state. */
-  return (nctl == 9 || nctl == 8 || nctl == 0) &&
-         read32(p + VMCB_ASID) == asid &&
+  /* 11.40 accepts original (9), legacy-struck (8), or extended-struck
+   * (0) so re-apply is safe.  10.40 NP-only follows the proven loader
+   * strictly: only untouched VMCBs (9) are candidates. */
+  if (np_only) {
+    if (nctl != 9)
+      return 0;
+  } else if (!(nctl == 9 || nctl == 8 || nctl == 0)) {
+    return 0;
+  }
+  return read32(p + VMCB_ASID) == asid &&
          (ncr3 & 0xfff) == 0 && ncr3 >= SCAN_LO && ncr3 < SCAN_HI &&
          (iopm & 0xfff) == 0 && iopm >= SCAN_LO && iopm < SCAN_HI;
 }
@@ -271,6 +284,7 @@ static void vmcb_disable_np_1160(uint64_t *param)
   const uint64_t dmap = param[1];
   const uint64_t needle_rip = param[5];
   const uint64_t needle_cr3 = param[6];
+  const int np_only = (param[7] == AP_MODE_1040);
   volatile uint64_t *result = (volatile uint64_t *)(uintptr_t)param[2];
   volatile uint64_t *ext = (volatile uint64_t *)(uintptr_t)param[4];
 
@@ -301,7 +315,8 @@ static void vmcb_disable_np_1160(uint64_t *param)
 
   if (self_count != 1) {
     error = 1;
-  } else if ((self_nctl != 9 && self_nctl != 8 && self_nctl != 0) ||
+  } else if ((np_only ? self_nctl != 9
+                      : (self_nctl != 9 && self_nctl != 8 && self_nctl != 0)) ||
              self_asid == 0 || self_asid >= 16 ||
              (self_ncr3 & 0xfff) != 0 || self_ncr3 < SCAN_LO ||
              self_ncr3 >= SCAN_HI || (self_iopm & 0xfff) != 0 ||
@@ -312,7 +327,7 @@ static void vmcb_disable_np_1160(uint64_t *param)
   /* Pass 2: exactly sixteen structurally valid VMCBs sharing ASID. */
   if (error == 0) {
     for (uint64_t pa = SCAN_LO; pa < SCAN_HI; pa += SCAN_STEP) {
-      if (vmcb_profile_ok(dmap + pa, self_asid)) {
+      if (vmcb_profile_ok(dmap + pa, self_asid, np_only)) {
         targets++;
         if (pa == self_pa)
           self_selected = 1;
@@ -324,12 +339,20 @@ static void vmcb_disable_np_1160(uint64_t *param)
       error = 4;
   }
 
-  /* Pass 3: extended strike. Pass 4: readback verification. */
+  /* Pass 3: strike. Pass 4: readback verification.
+   * 10.40 NP-only: NESTED_CTRL 9 -> 8 (clear NP, keep GMET), CLEAN = 0,
+   * and no TIER masks/bitmaps.  11.40: unchanged tiered extended strike. */
   if (error == 0) {
     for (uint64_t pa = SCAN_LO; pa < SCAN_HI; pa += SCAN_STEP) {
       uint64_t p = dmap + pa;
-      if (vmcb_profile_ok(p, self_asid)) {
-        vmcb_apply_extended(p, dmap);
+      if (vmcb_profile_ok(p, self_asid, np_only)) {
+        if (np_only) {
+          uint64_t nctl = read64(p + VMCB_NESTED_CTRL);
+          vmcb_write64(p + VMCB_NESTED_CTRL, nctl & ~1ULL);
+          vmcb_write32(p + VMCB_CLEAN, 0);
+        } else {
+          vmcb_apply_extended(p, dmap);
+        }
         written++;
       }
     }
@@ -344,9 +367,10 @@ static void vmcb_disable_np_1160(uint64_t *param)
           read64(p + VMCB_IOPM_BASE_PA) >= SCAN_LO &&
           read64(p + VMCB_IOPM_BASE_PA) < SCAN_HI &&
           read32(p + VMCB_CLEAN) == 0 &&
-          (read32(p + VMCB_INTERCEPT_V3) & VEC3_CLR_ALL) == 0 &&
-          (read32(p + VMCB_INTERCEPT_V4) & VEC4_CLR_ALL) == 0 &&
-          (read32(p + VMCB_INTERCEPT_CR) & CR_CLR_ALL)   == 0)
+          (np_only ||
+           ((read32(p + VMCB_INTERCEPT_V3) & VEC3_CLR_ALL) == 0 &&
+            (read32(p + VMCB_INTERCEPT_V4) & VEC4_CLR_ALL) == 0 &&
+            (read32(p + VMCB_INTERCEPT_CR) & CR_CLR_ALL)   == 0)))
         verified++;
     }
     if (written != 16 || verified != 16)
@@ -404,7 +428,7 @@ static void vmcb_disable_np_legacy(uint64_t *param)
 
 void vmcb_disable_np(uint64_t *param)
 {
-  if (param[7] == AP_MODE_1160)
+  if (param[7] == AP_MODE_1160 || param[7] == AP_MODE_1040)
     vmcb_disable_np_1160(param);
   else
     vmcb_disable_np_legacy(param);

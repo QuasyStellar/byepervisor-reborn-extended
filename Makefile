@@ -48,10 +48,10 @@ CFLAGS := -Wall -Werror -Wno-unused-function -Wno-unused-const-variable -g -I./i
 
 all: $(ELF)
 
-$(PAYLOAD_HDR): $(PAYLOAD_DIR)/break_hv.c $(PAYLOAD_DIR)/entry.S $(PAYLOAD_DIR)/link.ld
-	BYPV_TIER=$(BYPV_TIER) BYPV_KEEP_CR3W=$(BYPV_KEEP_CR3W) sh $(PAYLOAD_DIR)/build.sh
+$(PAYLOAD_HDR): $(PAYLOAD_DIR)/break_hv.c $(PAYLOAD_DIR)/entry.S $(PAYLOAD_DIR)/link.ld $(PAYLOAD_DIR)/build.sh
+	CC=$(CC) LD=$(LD) OBJCOPY=$(OBJCOPY) BYPV_TIER=$(BYPV_TIER) BYPV_KEEP_CR3W=$(BYPV_KEEP_CR3W) sh $(PAYLOAD_DIR)/build.sh
 
-$(ELF): $(PAYLOAD_HDR) main.c kdlsym.c khook.c resume_hook_1140.c paging.c util.c dump.c verify_tier.c
+$(ELF): $(PAYLOAD_HDR) main.c kdlsym.c khook.c resume_hook_1140.c resume_hook_1040.c paging.c util.c dump.c verify_tier.c $(wildcard include/*.h) $(wildcard include/offsets/*.h)
 	$(CC) $(CFLAGS) -DBYPV_TIER=$(BYPV_TIER) -DBYPV_KEEP_CR3W=$(BYPV_KEEP_CR3W) -o $@ $(filter %.c,$^)
 
 clean:

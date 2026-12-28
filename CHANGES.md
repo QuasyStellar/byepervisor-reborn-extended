@@ -6,14 +6,15 @@ upstream behaviour.
 
 ## Scope
 
-* Firmware support reduced from the Reborn multi firmware matrix
-  (11.40, 12.00 through 13.60) to **11.40 only**.
-* All non 11.40 offset tables (`include/offsets/12_*.h`,
+* Firmware support is **11.40 (tiered path)** plus **10.40 (raw
+  0x10400007 regular retail, NP-only path)**; the old Reborn 12.00–13.60
+  tables were deleted.
+* All non 11.40/10.40 offset tables (`include/offsets/12_*.h`,
   `include/offsets/13_*.h`) deleted.
-* `kdlsym.c` rewritten to perform a single 11.40 check per symbol
-  lookup and to return zero on any other firmware.
-* `main.c` aborts with a notification if the detected firmware is not
-  11.40, even when offsets happen to resolve to non zero.
+* `kdlsym.c` dispatches at runtime: 11.40 uses the original table,
+  10.40 uses `include/offsets/10_40.h` and cached runtime dmap.
+* `main.c` accepts 10.40 (raw `0x10400007`, regular SoC only) or
+  11.40; every other firmware aborts with a notification.
 
 ## AP side strike (`break_hv_payload/break_hv.c`)
 
@@ -129,3 +130,63 @@ a full cold boot followed by rest mode entry and resume:
 Clearing GMET in isolation crashed the Sony resume path across every
 tier it was tested against, which is why the bit is no longer
 configurable.
+
+## 10.40 support (branch `1040-support`)
+
+Adds PS5 10.40 (raw `0x10400007`, regular retail only) without changing
+the 11.40 tiered strike path.
+
+* `include/offsets/10_40.h` — 10.40 symbol/gadget table from the 10.40
+  byepervisor loader/port sources. Gadgets `ST_RCX_RDX = 0x835357` and
+  `MOV_RAX_RSI = 0x8E79F4` were byte-verified in
+  `dumps/kernel_text_1040_w32.bin` (the 10.01-inherited values
+  `0x8351D7`/`0x8E77D4` are not gadgets); `PMAP_STORE` left 0
+  (unverified, unused — 10.40 derives pmap from proc 0).
+* `kdlsym.c` — runtime firmware dispatch for 11.40 vs 10.40; 10.40
+  direct-map base is cached at runtime (`kdset_dmap_1040`, pml4-cr3).
+* `khook.c` — 10.40 has no `POP_R8`/`STORE_RCX_R8`; chain stores and
+  the resume-rip store fall back to `POP_RDI(addr-8)+POP_RCX+STORE_RDI8_RCX`.
+  `kh_chain_g` fails closed on a zero gadget. `kh_trigger` now saves
+  r15..r12/rbx for the shared `DBREG_RESUME` context (they were zeroed
+  by the gadget, which would corrupt the caller after `kh_trigger`).
+* `break_hv_payload/break_hv.c` — AP payload dispatches on param[7]:
+  11.40 (`BAP-1161`) keeps the tiered strike; 10.40 (`BAP-1041`) runs
+  NP-only: identity via guest CR3+RIP, require untouched VMCBs
+  (`NESTED_CTRL == 9`), 16 sharing ASID, write `NESTED_CTRL = nctl & ~1`
+  (9 -> 8, GMET untouched) + `CLEAN = 0`, verify 16/16 and report the
+  same result/stash layout. No TIER masks/bitmaps on 10.40.
+* 10.40 VMCB intercept fields from local dump (`dumps/hv/hv1040.bin`,
+  VMCB bank PA `0x62a57000+i*0x2000`, all 16 cores): `CR` (0x00) =
+  `0x00100000` (only WRITE_CR4 bit 20 set; WRITE_CR0 bit 16 clear),
+  `V3` (0x0C) = `0xdc480026` (bits 1,2,5,19,22,26,27,28,30,31),
+  `V4` (0x10) = `0x0000417f` (WBINVD bit 9 already clear).  Therefore
+  WBINVD needs no 10.40 tier clear; 10.40 stays NP-only default, and
+  an optional T1 subset clearing only already-clear bits would be a
+  no-op that grows the AP payload past the 0x800 staging slot, so it
+  is not added.  Host `verify_1040_state` requires V4 bit 9 clear on
+  every live VMCB and filters by the AP `asid_hint` (the window also
+  contains a second 16-entry VMCB bank with ASID=2/nctl=9 at PA
+  0x62a2e000..; without the filter live verify saw 16/32).
+* `resume_hook_1040.c`/`.h` — 10.40 carrier (regular retail only):
+  derives proc 0 pmap/cr3/dmap (`proc+0x200 -> vmspace+0x1D8 -> pmap`,
+  `pmap+0x20/0x28`), validates TSS/IDT #DB gate, clears NX on the AP
+  page path, clears XOTEXT/sets RW on leaf kernel-text PDE/PTE,
+  installs the khook #DB hook on `HV_MP_STARTUP_CALL`, stages the AP
+  payload in `DATA_CAVE`, enters rest mode, waits for the AP result,
+  restores the gate/16 IST6 slots, and verifies 16/16 live VMCBs
+  (`NESTED_CTRL == 8`) from the host. Rollback on `kh_install` failure.
+  `STATE_ARMED_1040` is written only after gate/IST verification; the
+  armed re-entry/AP wait paths are bounded (120 s) and request rest when
+  a previous arm is pending. `kh_chain_store` sets `chain->err` on the
+  fallback failure path and non-oneshot khook installs fail closed when
+  `OR_RCX_EAX` is unavailable (10.40).
+* `main.c` — firmware guard accepts 11.40 or 10.40 retail; 10.40 routes
+  to `resume_hook_1040_run` and ignores `BYPV_TIER`; Pro refused on
+  10.40. 11.40 flow unchanged.
+* Build: `break_hv_payload/build.sh` accepts `LD`/`OBJCOPY` overrides and
+  the Makefile passes SDK tools so ELF builds work on macOS/Linux.
+  AP payload length at TIER=3 is 1980 bytes (< 0x800 staging slot).
+* Status: live-verified on 2026-12-28 regular retail 10.40 (cold boot +
+  rest/wake): strike applied and host verify printed 16/16 VMCBs
+  NP-only with `V4.WBINVD` bit9=0.  Paired watchdog-killer 10.40 run
+  also passed 7/7 tests. 10.40 Pro remains refused.
